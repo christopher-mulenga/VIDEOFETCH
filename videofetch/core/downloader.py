@@ -1,4 +1,3 @@
-
 """
 Download engine for VideoFetch.
 
@@ -348,6 +347,37 @@ class DownloadEngine:
     and cancellation only affects the currently running download on that
     instance. Create one engine per concurrent download when running
     multiple downloads in parallel.
+
+    Cancellation lifecycle
+    ----------------------
+    The engine tracks three cancellation-related fields, all guarded by
+    ``self._lock``:
+
+    * ``_active`` — a download is currently running.
+    * ``_accept_cancellation`` — the running download has not yet committed
+      its completion decision and therefore still observes ``_cancel_event``.
+    * ``_pre_cancel`` — a cancellation intent recorded while the engine was
+      idle. It is consumed (and cleared) atomically at the next
+      :meth:`download` activation. This is what allows a caller such as
+      ``DownloadManager`` to cancel an engine immediately after creating and
+      registering it, before ``download()`` has been invoked.
+
+    Cancellation semantics by timing:
+
+    * **Idle** — ``cancel()`` sets ``_pre_cancel``. The next ``download()``
+      raises ``DownloadCancelledError`` at activation without starting
+      yt-dlp. The engine remains reusable.
+    * **Active and accepting** — ``cancel()`` sets ``_cancel_event``, which
+      the progress/postprocessor hooks and the atomic completion decision
+      translate into ``DownloadCancelledError``.
+    * **Active and committed** — the completion decision has been made;
+      ``cancel()`` is a no-op and cannot retroactively cancel success.
+
+    Because ``cancel()`` and the activation section of ``download()`` both
+    acquire the same lock, there is no window in which a cancellation intent
+    can be lost between idle and active states. ``_pre_cancel`` is cleared
+    at activation and again in the ``finally`` block, so it cannot leak into
+    a subsequent download on a reused engine.
     """
 
     def __init__(self, output_dir: str) -> None:
@@ -373,6 +403,8 @@ class DownloadEngine:
         self._lock = threading.Lock()
         self._active = False
         self._accept_cancellation = False
+        # Cancellation intent recorded while idle; consumed at activation.
+        self._pre_cancel = False
 
     # -- public properties --------------------------------------------------
 
@@ -391,19 +423,33 @@ class DownloadEngine:
 
     def cancel(self) -> None:
         """
-        Request cancellation of the currently running download.
+        Request cancellation of the current or next download.
 
-        Acquires the engine lock so cancellation cannot race with activation,
-        with clearing of the cancellation event, or with the completion
-        decision. The cancellation event is set only while a download is
-        active *and* still accepting cancellation, so a request that arrives
-        after the completion decision has been committed is a genuine no-op.
+        Decided atomically under ``self._lock``:
 
-        Safe to call from any thread.
+        * **Idle** (no download active): record ``_pre_cancel = True`` so the
+          next :meth:`download` raises ``DownloadCancelledError`` at
+          activation without starting yt-dlp. This is the pre-start
+          handshake used by ``DownloadManager``.
+        * **Active and accepting**: set ``_cancel_event``; the running
+          download observes it via hooks and the atomic completion decision.
+        * **Active and committed**: no-op. The completion decision has
+          already been made; a late cancellation must not retroactively
+          cancel a successful download.
+
+        Safe to call from any thread. Cancellation is scoped to this engine
+        instance and cannot affect unrelated downloads.
         """
         with self._lock:
-            if self._active and self._accept_cancellation:
-                self._cancel_event.set()
+            if self._active:
+                if self._accept_cancellation:
+                    self._cancel_event.set()
+                # If not accepting cancellation, the completion decision has
+                # been committed; a late cancel is intentionally ignored.
+            else:
+                # Idle: remember the intent so download() honours it at
+                # activation. Never lost between registration and start.
+                self._pre_cancel = True
 
     def download(
         self,
@@ -435,7 +481,8 @@ class DownloadEngine:
 
         Raises:
             InvalidDownloadURLError: if *url* is not a valid supported URL.
-            DownloadCancelledError: if :meth:`cancel` was called.
+            DownloadCancelledError: if :meth:`cancel` was called before the
+                completion decision was committed.
             DownloadError: for any other download failure, including
                 filesystem errors while preparing the output directory.
             TypeError: for non-string URL/type/quality arguments.
@@ -457,16 +504,32 @@ class DownloadEngine:
         # raising TypeError/ValueError as documented.
         selector = build_format_selector(download_type, quality)
 
-        # Activate under the lock and clear the cancellation event in the
-        # same critical section so a concurrent cancel() cannot slip in
-        # before activation or have its event cleared afterwards.
+        # --- Activation (atomic with cancel()) ----------------------------
+        # Hold the lock while consuming pre-start cancellation and setting
+        # active state, so a concurrent cancel() cannot slip in between the
+        # pre-cancel check and activation, nor have its intent cleared
+        # afterwards.
         with self._lock:
             if self._active:
                 raise DownloadError(
                     "This DownloadEngine instance is already downloading; "
                     "create a separate engine for concurrent downloads."
                 )
+
+            # Consume any pre-start cancellation request recorded by
+            # cancel() while the engine was idle.
+            pre_cancel_requested = self._pre_cancel
+            self._pre_cancel = False
+
             self._cancel_event.clear()
+
+            if pre_cancel_requested:
+                # Honour the handshake: do not activate, do not start
+                # yt-dlp, and leave the engine reusable for a future call.
+                self._active = False
+                self._accept_cancellation = False
+                raise DownloadCancelledError("Download was cancelled")
+
             self._active = True
             self._accept_cancellation = True
 
@@ -480,6 +543,9 @@ class DownloadEngine:
             with self._lock:
                 self._accept_cancellation = False
                 self._active = False
+                # Clear any late idle cancellation so it cannot leak into a
+                # subsequent download on this reused engine.
+                self._pre_cancel = False
 
     # -- internals ----------------------------------------------------------
 
@@ -673,81 +739,69 @@ class DownloadEngine:
 #     "nooverwrites": True.
 # 11. The obsolete "overwrites" key is not present in the options dict.
 #
-# --- Audio final filepath ---
+# --- Final filepath resolution ---
 # 12. Audio extraction where the original intermediate file still exists:
 #     the intermediate file is NOT returned.
 # 13. Audio extraction where the final file has a different extension:
 #     the final path is returned.
 # 14. Audio extraction where neither requested_downloads nor filepath
 #     resolve: DownloadError is raised.
-# 15. Missing final audio output (file deleted after extraction):
-#     DownloadError is raised.
-#
-# --- Video final filepath ---
+# 15. Missing final audio output: DownloadError is raised.
 # 16. requested_downloads[*].filepath is preferred when it exists.
 # 17. Falls back to top-level filepath, then _filename, then the
 #     pre-postprocess path when it still exists.
-#
-# --- Relative path resolution ---
 # 18. With output_dir="downloads", a relative path "video.mp4" resolves
 #     to "downloads/video.mp4", not the process CWD.
 # 19. A relative path that already includes output_dir is not duplicated.
 # 20. Absolute paths are preserved and confirmed with os.path.isfile.
 # 21. A path relative to the process CWD (outside output_dir) is resolved
 #     against the CWD as a last resort.
-# 22. Missing final output file -> DownloadError.
 #
 # --- Progress ---
-# 23. progress_hook receives ProgressInfo with correct percent/bytes/eta.
-# 24. Non-finite/invalid progress values produce None fields, no crash.
-# 25. A raising progress callback does not crash the engine.
+# 22. progress_hook receives ProgressInfo with correct percent/bytes/eta.
+# 23. Non-finite/invalid progress values produce None fields, no crash.
+# 24. A raising progress callback does not crash the engine.
 #
 # --- Callbacks ---
-# 26. completion_callback receives DownloadResult; a raising callback does
+# 25. completion_callback receives DownloadResult; a raising callback does
 #     not prevent the result from being returned.
 #
-# --- Cancellation timing ---
-# 27. cancel() before activation (no download active) is a no-op.
-# 28. cancel() during a simulated progress hook raises
-#     DownloadCancelledError, not success.
-# 29. cancel() during post-processing raises DownloadCancelledError.
-# 30. Cancellation requested immediately before YoutubeDL is instantiated
-#     raises DownloadCancelledError without constructing YoutubeDL.
-# 31. Cancellation requested immediately after yt-dlp returns but before
-#     the completion decision is honoured: DownloadCancelledError is raised
-#     and success is not reported.
-# 32. Cancellation after the completion decision is ignored.
-# 33. Concurrent cancel() calls do not deadlock.
-# 34. Concurrent cancel() and download() calls yield a consistent outcome.
-# 35. Two engines run concurrent downloads; cancelling one leaves the other
-#     unaffected.
+# --- Cancellation: pre-start handshake ---
+# 26. cancel() on a freshly constructed engine (idle) then download():
+#     DownloadCancelledError is raised without instantiating YoutubeDL.
+# 27. cancel() before download() from another thread while the worker is
+#     about to call download(): the request is honoured at activation.
+# 28. A cancelled pre-start request does not leak into a subsequent
+#     download() on the same engine: the second call proceeds normally.
+# 29. cancel() called twice while idle is idempotent; a subsequent
+#     download() is cancelled once and the flag is cleared.
 #
-# --- Active-state reporting and post-decision lifecycle ---
-# 36. is_active is True while a download is running and False after success.
-# 37. is_active is False after a failure.
-# 38. is_active is False after cancellation.
-# 39. A cancel() after the completion decision does not flip is_active or
-#     affect the reported result.
-# 40. The engine remains active during filepath resolution and result
-#     construction; a second download started at that moment is rejected
-#     with DownloadError.
-# 41. The engine remains active while the completion callback is running;
-#     a second download started from inside the callback is rejected.
-# 42. The finally block cannot mark a subsequent download inactive:
-#     simulate a delayed first download whose finally block runs after a
-#     second download has been started on the same engine (only possible
-#     if activation were allowed — verify it is not), and confirm is_active
-#     reflects the second download correctly.
+# --- Cancellation: active ---
+# 30. cancel() during a progress hook raises DownloadCancelledError and
+#     is not reported as success.
+# 31. cancel() during post-processing raises DownloadCancelledError.
+# 32. cancel() concurrently with activation yields a consistent outcome:
+#     either the download proceeds or DownloadCancelledError is raised,
+#     never success with a missed cancel.
+#
+# --- Cancellation: post-decision ---
+# 33. cancel() after the completion decision is a no-op; the download
+#     reports success.
+# 34. Concurrent cancel() calls do not deadlock.
+#
+# --- Active-state reporting ---
+# 35. is_active is True while a download is running and False after
+#     success, failure, or cancellation.
 #
 # --- Failure isolation ---
-# 43. After a failed download, a subsequent download on the same engine
+# 36. After a failed download, a subsequent download on the same engine
 #     succeeds.
-# 44. After a cancelled download, a subsequent download on the same engine
-#     succeeds.
-# 45. Simulated DownloadError from YoutubeDL surfaces as DownloadError.
-# 46. Simulated PermissionError surfaces as DownloadError.
-# 47. An unexpected ordinary exception from yt-dlp surfaces as DownloadError
-#     with the original exception as __cause__.
+# 37. After a cancelled download, a subsequent download on the same engine
+#     succeeds and is not affected by stale _pre_cancel.
+# 38. Simulated DownloadError from YoutubeDL surfaces as DownloadError.
+# 39. Simulated PermissionError surfaces as DownloadError.
+# 40. An unexpected ordinary exception from yt-dlp surfaces as
+#     DownloadError with the original exception as __cause__.
 #
-# Because the module never touches the network at import time, tests can
-# construct a DownloadEngine without side effects.
+# Note: this plan is documented only; no tests were executed as part of
+# producing this module.

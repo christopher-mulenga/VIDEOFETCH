@@ -174,13 +174,19 @@ class DownloadManager:
         # Download IDs whose worker slot has been acquired and not yet
         # released. Used solely for exact running-count accounting.
         self._dispatched: set[str] = set()
+        # Thread identifiers of workers currently executing _run_worker.
+        # Guarded by ``self._lock``. Used by shutdown() to detect whether
+        # it is being called from one of the manager's own workers.
+        self._worker_thread_ids: set[int] = set()
         self._running_count = 0
         self._shutdown = False
 
         # Executor is created lazily so importing and constructing a manager
         # does not spawn worker threads until the first download starts.
-        # It is *not* set to None once created: shutdown uses it for later
-        # waits, and no code path recreates it after shutdown begins.
+        # It is never set back to None, so every shutdown() call can invoke
+        # its ``shutdown()`` method. ThreadPoolExecutor.shutdown is
+        # idempotent: the first call initiates teardown, later calls with
+        # wait=True still block until the workers drain.
         self._executor: ThreadPoolExecutor | None = None
 
     # -- public API: enqueue ------------------------------------------------
@@ -283,6 +289,8 @@ class DownloadManager:
                 # engine if it is already registered. If the engine is not
                 # yet registered, the worker will observe cancel_requested
                 # under its registration lock and cancel before starting.
+                # downloader.py's pre-start handshake (``_pre_cancel``)
+                # ensures the request is honoured at download activation.
                 record.cancel_requested = True
                 engine = self._engines.get(download_id)
 
@@ -377,24 +385,42 @@ class DownloadManager:
         """
         Prevent new downloads and optionally wait for active ones.
 
-        Pending downloads are marked cancelled and their state callbacks are
-        invoked outside the lock. Active downloads are *not* forcibly
-        terminated (Python cannot do that safely); the engine's own
-        ``cancel()`` is invoked so they unwind promptly.
+        The first call performs one-time manager teardown:
 
-        The executor is shut down exactly once with ``wait=False`` so that
-        no further submissions occur, but the executor reference is kept so
-        that a later ``shutdown(wait=True)`` can still block until the
-        workers finish. Concurrent shutdown calls are safe.
+        * Sets ``_shutdown`` so new downloads are rejected.
+        * Marks every pending record ``CANCELLED`` and fires state callbacks.
+        * Marks every active record ``cancel_requested`` and calls
+          ``engine.cancel()`` on each registered engine. Thanks to
+          ``downloader.py``'s pre-start handshake (``_pre_cancel``), engines
+          registered but not yet started also observe the cancellation.
+
+        Subsequent calls do **not** repeat engine cancellation or state
+        callbacks; only executor shutdown is evaluated per call.
+
+        Every call — first or subsequent — independently decides whether it
+        must wait. If an executor exists, ``executor.shutdown()`` is always
+        invoked:
+
+        * ``wait=True`` when the caller asked to wait and is *not* one of
+          this manager's worker threads.
+        * ``wait=False`` when the caller is a manager worker thread, even if
+          it asked to wait (a thread cannot join itself).
+        * ``wait=False`` when the caller explicitly passed ``wait=False``.
+
+        Because the executor reference is retained and
+        ``ThreadPoolExecutor.shutdown`` is idempotent, a later external
+        ``shutdown(wait=True)`` still blocks until all workers have drained,
+        even if an earlier call used ``wait=False``.
 
         After shutdown, :meth:`add_download` raises ``RuntimeError``.
         """
         cancelled_snapshots: list[DownloadRecord] = []
         engines_to_cancel: list[DownloadEngine] = []
+        executor: ThreadPoolExecutor | None
+        called_from_worker: bool
 
         with self._lock:
-            first_shutdown = not self._shutdown
-            if first_shutdown:
+            if not self._shutdown:
                 self._shutdown = True
 
                 # Cancel all pending items.
@@ -411,27 +437,29 @@ class DownloadManager:
                     if record.state == DownloadState.DOWNLOADING:
                         record.cancel_requested = True
 
-            engines_to_cancel = list(self._engines.values())
-            executor = self._executor
+                # Collect registered engines for one-time cancellation.
+                engines_to_cancel = list(self._engines.values())
 
-        # Notify callbacks outside the lock.
+            executor = self._executor
+            called_from_worker = threading.get_ident() in self._worker_thread_ids
+
+        # Notify callbacks outside the lock (first call only).
         for snapshot in cancelled_snapshots:
             self._notify_state(snapshot)
 
-        # Cancel active engines outside the lock.
+        # Cancel active engines outside the lock (first call only).
         for engine in engines_to_cancel:
             try:
                 engine.cancel()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
 
-        # Shut down the executor once without blocking. Keeping the
-        # reference lets later shutdown(wait=True) calls wait for workers.
+        # Every call invokes executor.shutdown() if an executor exists.
+        # The executor reference is never cleared, so a later external
+        # wait=True call still blocks on drain. Never called under the lock.
         if executor is not None:
-            if wait:
-                executor.shutdown(wait=True)
-            else:
-                executor.shutdown(wait=False)
+            effective_wait = wait and not called_from_worker
+            executor.shutdown(wait=effective_wait)
 
     # -- internals ---------------------------------------------------------
 
@@ -527,7 +555,7 @@ class DownloadManager:
 
         The record is moved to the appropriate terminal state: CANCELLED if
         shutdown or cancellation was requested, FAILED otherwise. The
-        worker slot is released exactly once via :meth:`_release_slot`.
+        worker slot is released exactly once via :meth:`_release_slot_locked`.
         """
         snapshot: DownloadRecord | None = None
         with self._lock:
@@ -563,81 +591,91 @@ class DownloadManager:
 
     def _run_worker(self, download_id: str) -> None:
         """Execute a single download using a dedicated engine."""
-        engine: DownloadEngine | None = None
+        thread_id = threading.get_ident()
+        with self._lock:
+            self._worker_thread_ids.add(thread_id)
+
         try:
-            with self._lock:
-                record = self._records.get(download_id)
-                if record is None or record.state != DownloadState.DOWNLOADING:
-                    return
-                url = record.url
-                download_type = record.download_type
-                quality = record.quality
-                output_dir = record.output_dir
+            engine: DownloadEngine | None = None
+            try:
+                with self._lock:
+                    record = self._records.get(download_id)
+                    if record is None or record.state != DownloadState.DOWNLOADING:
+                        return
+                    url = record.url
+                    download_type = record.download_type
+                    quality = record.quality
+                    output_dir = record.output_dir
 
-            engine = DownloadEngine(output_dir)
+                engine = DownloadEngine(output_dir)
 
-            # Register the engine and re-check cancellation/shutdown under
-            # the lock. This closes the race where cancel() or shutdown()
-            # ran between the pre-read above and engine creation. If either
-            # requested cancellation, the engine's pre-start cancellation
-            # handshake (see the required downloader.py change) makes the
-            # subsequent download() return immediately with
-            # DownloadCancelledError.
-            with self._lock:
-                self._engines[download_id] = engine
-                current = self._records.get(download_id)
-                cancel_now = self._shutdown or (
-                    current is not None and current.cancel_requested
+                # Register the engine and re-check cancellation/shutdown
+                # under the lock. This closes the race where cancel() or
+                # shutdown() ran between the pre-read above and engine
+                # creation. If either requested cancellation,
+                # engine.cancel() records a pre-start cancellation intent
+                # (``_pre_cancel`` in downloader.py) that download()
+                # honours atomically at activation.
+                with self._lock:
+                    self._engines[download_id] = engine
+                    current = self._records.get(download_id)
+                    cancel_now = self._shutdown or (
+                        current is not None and current.cancel_requested
+                    )
+
+                if cancel_now:
+                    try:
+                        engine.cancel()
+                    except Exception:  # noqa: BLE001 - best-effort cancel
+                        pass
+
+                def progress_cb(info: ProgressInfo) -> None:
+                    snapshot: DownloadRecord | None = None
+                    with self._lock:
+                        current = self._records.get(download_id)
+                        if current is not None:
+                            current.progress = info
+                            snapshot = _clone_record(current)
+                    if snapshot is not None:
+                        self._notify_progress(snapshot, info)
+
+                result = engine.download(
+                    url,
+                    download_type=download_type,
+                    quality=quality,
+                    progress_callback=progress_cb,
                 )
 
-            if cancel_now:
-                try:
-                    engine.cancel()
-                except Exception:  # noqa: BLE001 - best-effort cancel
-                    pass
-
-            def progress_cb(info: ProgressInfo) -> None:
                 snapshot: DownloadRecord | None = None
                 with self._lock:
                     current = self._records.get(download_id)
-                    if current is not None:
-                        current.progress = info
+                    if current is not None and current.state not in _TERMINAL_STATES:
+                        current.state = DownloadState.COMPLETED
+                        current.result = result
+                        current.error = None
+                        current.error_type = None
                         snapshot = _clone_record(current)
                 if snapshot is not None:
-                    self._notify_progress(snapshot, info)
+                    self._notify_state(snapshot)
 
-            result = engine.download(
-                url,
-                download_type=download_type,
-                quality=quality,
-                progress_callback=progress_cb,
-            )
-
-            snapshot: DownloadRecord | None = None
-            with self._lock:
-                current = self._records.get(download_id)
-                if current is not None and current.state not in _TERMINAL_STATES:
-                    current.state = DownloadState.COMPLETED
-                    current.result = result
-                    current.error = None
-                    current.error_type = None
-                    snapshot = _clone_record(current)
-            if snapshot is not None:
-                self._notify_state(snapshot)
-
-        except InvalidDownloadURLError as exc:
-            self._finalize_failure(download_id, exc, DownloadState.FAILED)
-        except DownloadCancelledError as exc:
-            self._finalize_failure(download_id, exc, DownloadState.CANCELLED)
-        except DownloadError as exc:
-            self._finalize_failure(download_id, exc, DownloadState.FAILED)
-        except Exception as exc:  # noqa: BLE001 - last-resort worker guard
-            self._finalize_failure(download_id, exc, DownloadState.FAILED)
+            except InvalidDownloadURLError as exc:
+                self._finalize_failure(download_id, exc, DownloadState.FAILED)
+            except DownloadCancelledError as exc:
+                self._finalize_failure(download_id, exc, DownloadState.CANCELLED)
+            except DownloadError as exc:
+                self._finalize_failure(download_id, exc, DownloadState.FAILED)
+            except Exception as exc:  # noqa: BLE001 - last-resort worker guard
+                self._finalize_failure(download_id, exc, DownloadState.FAILED)
+            finally:
+                if engine is not None:
+                    with self._lock:
+                        self._engines.pop(download_id, None)
+                self._on_worker_finished(download_id)
         finally:
-            if engine is not None:
-                with self._lock:
-                    self._engines.pop(download_id, None)
-            self._on_worker_finished(download_id)
+            # Guarantee thread-tracking cleanup cannot be skipped, even if
+            # _on_worker_finished() raises unexpectedly.
+            with self._lock:
+                self._worker_thread_ids.discard(thread_id)
 
     def _finalize_failure(
         self,
@@ -714,3 +752,5 @@ def _clone_record(record: DownloadRecord) -> DownloadRecord:
         error_type=record.error_type,
         cancel_requested=record.cancel_requested,
     )
+
+
