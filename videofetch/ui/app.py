@@ -4,6 +4,7 @@ import queue
 import tkinter as tk
 from tkinter import ttk,messagebox
 from pathlib import Path
+from types import SimpleNamespace
 from videofetch.config import DATABASE_PATH,default_output_directory
 from videofetch.core.download_manager import DownloadManager,DownloadState
 from videofetch.data.database import DownloadDatabase
@@ -21,6 +22,7 @@ class VideoFetchApp:
             state_callback=lambda record:self.events.put(("state",record)),
             progress_callback=lambda record,info:self.events.put(("progress",record)))
         self._build_ui(); root.protocol("WM_DELETE_WINDOW",self._close); root.after(150,self._process_events)
+        self._refresh()
     def _build_ui(self):
         style=ttk.Style(self.root)
         try: style.theme_use("clam")
@@ -57,7 +59,19 @@ class VideoFetchApp:
         if changed: self._refresh()
         try: self.root.after(150,self._process_events)
         except tk.TclError: pass
-    def _refresh(self): self.downloads.set_records(self.manager.list_downloads())
+    def _refresh(self):
+        current=self.manager.list_downloads()
+        current_ids={record.download_id for record in current}
+        for row in self.database.list_downloads():
+            if row["download_id"] in current_ids: continue
+            current.append(SimpleNamespace(
+                download_id=row["download_id"],url=row["url"],
+                download_type=row["download_type"],quality=row["quality"],
+                state=SimpleNamespace(value=row["state"]),progress=None,
+                result=SimpleNamespace(title=row["title"],filepath=row["filepath"]) if row["filepath"] or row["title"] else None
+            ))
+        self.downloads.set_records(current)
     def _close(self):
         if not messagebox.askyesno("Exit VideoFetch","Close VideoFetch and cancel active downloads?",parent=self.root): return
         self.manager.shutdown(wait=False); self.root.destroy()
+
